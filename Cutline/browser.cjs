@@ -225,7 +225,7 @@ async function planEdit(r){
   }
   const used=new Map()
   s.timeline=times.slice(1).map((end,i)=>{
-    const start=times[i],sig=samples[Math.floor((start+end)/2/duration*count)]
+    const start=times[i],sig=samples[Math.floor((start+end)/2/Math.min(ref.duration,180)*count)]
     const score=a=>diff(a.sig,sig)*opt.strength/100+(used.get(a.id)||0)*120
     const a=[...s.assets].sort((a,b)=>score(a)-score(b))[0]
     used.set(a.id,(used.get(a.id)||0)+1)
@@ -238,7 +238,7 @@ async function planEdit(r){
 }
 function outputType(audio=false){
   if(!window.MediaRecorder)throw Error("Use a modern desktop browser with video recording support.")
-  const list=audio?["video/mp4;codecs=avc1.42E01F,mp4a.40.2","video/mp4","video/webm;codecs=vp8,opus","video/webm"]:["video/mp4;codecs=avc1.42E01F","video/mp4","video/webm;codecs=vp8","video/webm"]
+  const list=audio?["video/mp4;codecs=avc1.42E028,mp4a.40.2","video/mp4","video/webm;codecs=vp8,opus","video/webm"]:["video/mp4;codecs=avc1.42E028","video/mp4","video/webm;codecs=vp8","video/webm"]
   const type=list.find(x=>MediaRecorder.isTypeSupported(x))
   if(!type)throw Error("Video recording is unavailable in this browser.")
   return type
