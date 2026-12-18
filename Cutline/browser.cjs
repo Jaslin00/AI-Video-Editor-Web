@@ -15,6 +15,8 @@ const html=read('templates/index.html')
 .replace(/<details><summary>AI tools[\s\S]*?<\/details>/,'<p>Browser edition · Visual scene matching. Keep this tab open during export.</p>')
 .replace('Export MP4','Export video')
 .replace('512 MB per batch','Stored on this device')
+.replace('<div>Local storage<p>Only in this browser</p></div>','<div id="localInfo">Local storage<p>Only in this browser</p></div>')
+.replaceAll('?v=5','?v=cloud1')
 if(html.includes('{%')||html.includes('{{'))throw Error('Unresolved template')
 fs.writeFileSync('dist/index.html',html)
 fs.writeFileSync('dist/static/studio.js',read('static/studio.js')
@@ -27,17 +29,152 @@ fs.writeFileSync('dist/static/editor.js',read('static/editor.js')
 .replace('return "/files/" + row.id + "/" + file;', 'return localURL(row,file);')
 .replace('url(file) + "?download"','url(file)').replace('file.slice(0, 6) + ".mp4"','file')
 .replaceAll('btn("Sign out", signOut),','').replace('on this server','in this browser')
+.replace('$("account").onclick = account;', '$("account").onclick = workspace;')
+.replace('document.title = row.title + " · Cutline 5";','document.title = row.title + " · Cutline 5"; if(member && missing(row).length)relink(row);')
+.replace('$("saved").textContent = "Saved";', '$("saved").textContent = member?"Cloud saved":"Saved";')
 .replace('Uploading and checking','Reading').replace('"AAC"','"Audio"')
-+'\n'+browserStudio.toString().split('\n').slice(1,-1).join('\n')+'\ninit().catch(error);\n')
++'\n'+browserStudio.toString().split('\n').slice(1,-1).join('\n')+'\nboot().catch(error);\n')
 
 function browserStudio(){
-const dbReady=new Promise((resolve,reject)=>{
-  const req=indexedDB.open("CutlineBrowser5",1)
+let member=null,guestDB
+async function cloud(action,data={}){
+  const res=await fetch("/api/cloud",{method:"POST",headers:{"Content-Type":"application/json","X-Cutline":"1"},
+    body:JSON.stringify({action,owner:member?.id,...data})})
+  const out=await res.json()
+  if(!res.ok)throw Error(out.error||"Cloud saving unavailable")
+  return out
+}
+function metadata(r){
+  const {settings,timeline,profile,ref,music,assets}=r.state
+  return {id:r.id,title:r.title,revision:r.revision,state:{settings,timeline,profile,ref,music,assets}}
+}
+function merge(remote,local){
+  if(local?.revision===remote.revision)return local
+  return {...remote,files:local?.files||{},rev:remote.revision,status:"",progress:0,
+    state:{...remote.state,current:null,history:local?.state.history||[]}}
+}
+function missing(r){
+  return [r.state.ref,r.state.music,...r.state.assets].filter(a=>a&&!r.files[a.file])
+}
+async function dbOp(op,key){
+  if(!member)return localOp(op,key)
+  if(op==="getAll"){
+    const rows=await cloud("list")
+    return Promise.all(rows.items.map(async x=>merge(x,await localOp("get",x.id))))
+  }
+  if(op==="get"){
+    const r=merge(await cloud("get",{id:key}),await localOp("get",key))
+    await localOp("put",r)
+    return r
+  }
+  if(op==="delete"){
+    const cached=await localOp("get",key)
+    await cloud("delete",{id:key,revision:cached?.revision})
+    return localOp("delete",key)
+  }
+  const result=await cloud("save",metadata(key))
+  key.revision=result.revision
+  await localOp("put",key)
+}
+function relink(r){
+  const files=missing(r)
+  if(!files.length)return
+  const c=dialog("Relink local media")
+  c.append(node("p","Your timeline is saved. Select original files by name and size on this device to preview or export."))
+  for(const a of files)c.append(node("p",a.name))
+  const input=node("input");input.type="file";input.multiple=true
+  input.onchange=async()=>{
+    const available=Array.from(input.files)
+    for(const a of files){
+      const f=available.find(x=>x.name===a.name&&x.size===a.size)
+      if(!f)continue
+      const fresh=await inspectFile(r,f,a.role)
+      r.files[a.file]=f
+      if(a.kind!=="audio")r.files[a.id+".jpg.thumb.jpg"]=r.files[fresh.id+".jpg.thumb.jpg"]
+      delete r.files[fresh.file];delete r.files[fresh.id+".jpg.thumb.jpg"];release(fresh.file)
+    }
+    await localOp("put",r)
+    $("modal").close();await openProject(r.id)
+  }
+  c.append(input)
+}
+function restart(){
+  sessionStorage.removeItem("openEdit");location.reload()
+}
+async function workspace(){
+  if(member){
+    const c=dialog("Cloud workspace")
+    c.append(node("p","Signed in as "+member.username),node("p","Projects and timelines sync. Keep your original files and exported versions on this device. Sign out to return to local projects."),
+      btn("Sign out",async()=>{await cloud("logout");restart()}))
+    if(!document.body.classList.contains("atHome")){
+      if(missing(row).length)c.append(btn("Relink media",()=>relink(row)))
+      c.append(btn("Project settings",account))
+    }
+    const guest=await new Promise((ok,no)=>{
+      const q=guestDB.transaction("projects").objectStore("projects").getAll()
+      q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)
+    })
+    if(guest.length){
+      c.append(node("h3","Copy a local project"))
+      for(const r of guest)c.append(btn(r.title,async e=>{
+        e.currentTarget.disabled=true
+        const copy={...r,id:uid(),revision:null,updated:Date.now()/1000}
+        await dbOp("put",copy);$("modal").close();await refresh(copy.id)
+      }))
+    }
+    return
+  }
+  const c=dialog("Sign in to Cutline")
+  c.append(node("p","Sync project names, media details, settings and timelines. Videos, photos, audio and exports stay in this browser."))
+  const form=node("form"),name=node("input"),pw=node("input"),message=node("p")
+  name.placeholder="Username";name.autocomplete="username";name.required=true
+  name.setAttribute("aria-label","Username");pw.type="password";pw.required=true
+  pw.placeholder="Password · 12 or more characters";pw.autocomplete="current-password";pw.setAttribute("aria-label","Password")
+  const go=node("button","Sign in","primary"),toggle=node("button","Create account")
+  toggle.type="button";let register=false
+  toggle.onclick=()=>{
+    register=!register;c.querySelector("h2").textContent=register?"Create your account":"Sign in to Cutline"
+    go.textContent=register?"Create account":"Sign in"
+    toggle.textContent=register?"Back to sign in":"Create account"
+    pw.autocomplete=register?"new-password":"current-password"
+    message.textContent=register?"Choose a unique username and keep your password safe. Password recovery is unavailable.":""
+  }
+  form.style.cssText="display:grid;gap:10px"
+  form.append(name,pw,go,toggle,message);c.append(form)
+  if(!document.body.classList.contains("atHome"))c.append(btn("Local project settings",account))
+  form.onsubmit=async e=>{
+    e.preventDefault();go.disabled=toggle.disabled=true;message.textContent="Connecting…"
+    try{await cloud(register?"register":"login",{username:name.value,password:pw.value});restart()}
+    catch(err){message.textContent=err.message;go.disabled=toggle.disabled=false}
+  }
+  name.focus()
+}
+async function boot(){
+  guestDB=await dbReady
+  try{member=(await cloud("session")).user}
+  catch{error("Cloud unavailable. Showing local projects only.")}
+  if(member){
+    dbReady=openStorage("CutlineUser-"+member.id)
+    document.querySelector(".welcomeRow .eyebrow").textContent="CLOUD WORKSPACE · "+member.username
+    $("localInfo").textContent="Cloud projects · Local media"
+  }
+  const badge=$("account")
+  badge.textContent=member?member.username.slice(0,2).toUpperCase():"Sign in"
+  badge.title=member?"Cloud account and project settings":"Sign in or create an account"
+  badge.setAttribute("aria-label",badge.title)
+  badge.style.cssText="width:auto;min-width:44px;padding:0 14px;font-size:14px;border-radius:22px"
+  await init()
+  badge.onclick=workspace
+}
+
+let dbReady=openStorage('CutlineBrowser5')
+function openStorage(name){return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(name,1)
   req.onupgradeneeded=()=>req.result.createObjectStore("projects",{keyPath:"id"})
   req.onerror=()=>reject(req.error)
   req.onsuccess=()=>resolve(req.result)
-})
-async function dbOp(op,key){
+})}
+async function localOp(op,key){
   const db=await dbReady
   return new Promise((resolve,reject)=>{
     const tx=db.transaction("projects",op.startsWith("get")?"readonly":"readwrite")
@@ -48,7 +185,7 @@ async function dbOp(op,key){
 }
 const uid=()=>crypto.randomUUID(),urls=new Map()
 function localURL(r,key){
-  if(!r.files[key]) return ""
+  if(!r.files[key]) return "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs="
   if(!urls.has(key))urls.set(key,URL.createObjectURL(r.files[key]))
   return urls.get(key)
 }
@@ -82,6 +219,8 @@ async function api(path,body){
     settings:{style:"Reference",format:"Portrait",resolution:720,strength:90,grade:25,volume:90,audio:"Reference",sync:true}}}:await dbOp("get",id)
   if(!r)throw Error("This project no longer exists.")
   if(!body)return r
+  if(member&&row?.id===r.id&&row.revision!==r.revision&&op!=="rename")throw Error("Project changed elsewhere. Reopen it before editing.")
+  if(missing(r).length&&["auto","plan","preview","export","variants"].includes(op))throw Error("Relink original media from the account menu first.")
   const s=r.state
   r.progress=0;r.status=""
   if(op==="rename")r.title=body.title
@@ -325,3 +464,5 @@ async function recordEdit(r,preview){
   }
 }
 }
+
+if(process.env.VERCEL_ENV==='production')require('node:child_process').execFileSync(process.execPath,['cloud-test.cjs'],{stdio:'inherit'})
